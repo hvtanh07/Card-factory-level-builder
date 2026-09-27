@@ -357,6 +357,25 @@ export interface BalanceResult {
   attempts: number;
 }
 
+export function getMaxColorsForCapacity(capacity: number): number {
+  if (capacity <= 4) return 2;
+  if (capacity <= 6) return 3;
+  if (capacity <= 8) return 4;
+  return 4; // 10 slot box (and above) maximum 4 colors
+}
+
+interface BoxHolder {
+  id: string;
+  isSpawner: boolean;
+  spawnerId?: string;
+  spawnerBoxIdx?: number;
+  boxColor: number;
+  capacity: number;
+  layerId: number;
+  isTray: boolean;
+  maxColors: number;
+}
+
 export function getEqualChunks(cap: number, numColors: number): number[] {
   const base = Math.floor(cap / numColors);
   const rem = cap % numColors;
@@ -369,12 +388,17 @@ export function getEqualChunks(cap: number, numColors: number): number[] {
 
 /**
  * Balances the deck so that:
- * 1. Inside each box, cards are clustered into contiguous color groups with nearly equal amounts (e.g. 2-2-2, 3-3, 2-2).
- * 2. Total card counts exactly match total colored box capacities (0 validation warnings).
- * 3. The resulting level is verified solvable with `maxSlots` conveyor slots (default: 4).
- * 4. Respects max colors per box limits with 2-color boxes being the most common for 3-color caps, and limited 4-color boxes for 4-color caps.
+ * 1. Shuffles starting from the completed form (all boxes containing their matching item color).
+ * 2. Swaps items only between boxes on the same layer or adjacent layer (|layerA - layerB| <= 1).
+ * 3. Enforces capacity-based max color limits:
+ *    - 4 slot box: max 2 colors
+ *    - 6 slot box: max 3 colors
+ *    - 8 slot box: max 4 colors
+ *    - 10 slot box: max 4 colors
+ * 4. Total card counts exactly match total colored box capacities (0 validation warnings).
+ * 5. The resulting level is verified solvable with `maxSlots` conveyor slots (default: 4).
  */
-export function balanceLevelCardDeckResult(data: LevelData, maxSlots = 4, maxColorsPerBox = 3): BalanceResult {
+export function balanceLevelCardDeckResult(data: LevelData, maxSlots = 4): BalanceResult {
   const coloredCaps = getColoredBoxCapacities(data);
   const colors = Object.keys(coloredCaps).map(Number).filter(c => coloredCaps[c] > 0);
   if (colors.length === 0) {
@@ -382,315 +406,322 @@ export function balanceLevelCardDeckResult(data: LevelData, maxSlots = 4, maxCol
   }
 
   const boardMap = new Map(data.BoardNodes.map(n => [n.Id, n]));
-  const sortedBoxes = [...data.BoxNodes].sort((a, b) => {
-    const layerA = boardMap.get(a.Id)?.LayerId ?? 0;
-    const layerB = boardMap.get(b.Id)?.LayerId ?? 0;
-    return layerB - layerA;
-  });
 
-  const coloredBoxes = sortedBoxes.filter(b => !b.IsPaperBox && !getBoxType(b.TypeId).isTray);
-  const trays = sortedBoxes.filter(b => b.IsPaperBox || getBoxType(b.TypeId).isTray);
+  // Build list of all box holders
+  const holders: BoxHolder[] = [];
 
-  const spawnerColoredBoxes: SpawnBox[] = [];
-  for (const sn of data.SpawnerNodes || []) {
-    for (const sb of sn.SpawnBoxes || []) {
-      if (!sb.IsPaperBox && !getBoxType(sb.TypeId).isTray) {
-        spawnerColoredBoxes.push(sb);
+  for (const bx of data.BoxNodes) {
+    const isTray = Boolean(bx.IsPaperBox || getBoxType(bx.TypeId).isTray);
+    const bType = getBoxType(bx.TypeId, isTray);
+    const bn = boardMap.get(bx.Id);
+    const layerId = bn ? (bn.LayerId ?? bn.TileMapId ?? 0) : 0;
+    holders.push({
+      id: bx.Id,
+      isSpawner: false,
+      boxColor: bx.BoxColor,
+      capacity: bType.capacity,
+      layerId,
+      isTray,
+      maxColors: getMaxColorsForCapacity(bType.capacity),
+    });
+  }
+
+  for (const sn of (data.SpawnerNodes || [])) {
+    const bn = boardMap.get(sn.Id);
+    const baseLayerId = bn ? (bn.LayerId ?? bn.TileMapId ?? 0) : 0;
+    for (let sIdx = 0; sIdx < sn.SpawnBoxes.length; sIdx++) {
+      const sb = sn.SpawnBoxes[sIdx];
+      const isTray = Boolean(sb.IsPaperBox || getBoxType(sb.TypeId).isTray);
+      const bType = getBoxType(sb.TypeId, isTray);
+      holders.push({
+        id: sb.Id,
+        isSpawner: true,
+        spawnerId: sn.Id,
+        spawnerBoxIdx: sIdx,
+        boxColor: sb.BoxColor,
+        capacity: bType.capacity,
+        layerId: baseLayerId,
+        isTray,
+        maxColors: getMaxColorsForCapacity(bType.capacity),
+      });
+    }
+  }
+
+  if (holders.length === 0) {
+    return { level: data, solvable: true, attempts: 0 };
+  }
+
+  // Account for initial belt cards if present
+  const beltCardCounts: Record<number, number> = {};
+  for (const c of (data.InitialCards || [])) {
+    beltCardCounts[c] = (beltCardCounts[c] || 0) + 1;
+  }
+
+  const completedCardsMap = new Map<string, number[]>();
+
+  const trays = holders.filter(h => h.isTray);
+  const coloredHolders = holders.filter(h => !h.isTray);
+
+  // Group colored holders by color
+  const holdersByColor: Record<number, BoxHolder[]> = {};
+  for (const ch of coloredHolders) {
+    if (!holdersByColor[ch.boxColor]) holdersByColor[ch.boxColor] = [];
+    holdersByColor[ch.boxColor].push(ch);
+  }
+
+  for (const c of colors) {
+    const colHolders = holdersByColor[c] || [];
+    const totalCap = colHolders.reduce((s, h) => s + h.capacity, 0);
+    const beltCount = beltCardCounts[c] || 0;
+    let cardsForBoxes = Math.max(0, totalCap - beltCount);
+
+    for (let i = 0; i < colHolders.length; i++) {
+      const h = colHolders[i];
+      const count = Math.min(cardsForBoxes, h.capacity);
+      completedCardsMap.set(h.id, Array(count).fill(c));
+      cardsForBoxes -= count;
+    }
+  }
+
+  // If trays exist, transfer some cards from colored boxes at same/adjacent layer into trays
+  for (const tray of trays) {
+    const trayCards: number[] = [];
+    const eligibleDonors = coloredHolders.filter(
+      ch => Math.abs(ch.layerId - tray.layerId) <= 1 && (completedCardsMap.get(ch.id)?.length || 0) > 2
+    );
+
+    let needed = tray.capacity;
+    while (needed > 0 && eligibleDonors.length > 0) {
+      for (const donor of eligibleDonors) {
+        if (needed <= 0) break;
+        const dCards = completedCardsMap.get(donor.id)!;
+        if (dCards.length > 2) {
+          const take = Math.min(needed, 2);
+          for (let k = 0; k < take; k++) {
+            trayCards.push(dCards.pop()!);
+          }
+          needed -= take;
+        }
       }
+      break;
     }
+    completedCardsMap.set(tray.id, trayCards);
   }
 
-  const allColoredHolders = [...coloredBoxes, ...spawnerColoredBoxes];
-  const totalDeckCards = Object.values(coloredCaps).reduce((sum, c) => sum + c, 0);
-
-  // 1. Calculate tray cards and evenly distribute remaining cards across all colored boxes
-  const trayTargetCounts = trays.map(tb => getBoxType(tb.TypeId, true).capacity);
-  const totalTrayCards = trayTargetCounts.reduce((sum, c) => sum + c, 0);
-
-  const remainingCardsCount = Math.max(allColoredHolders.length, totalDeckCards - totalTrayCards);
-  const numColored = allColoredHolders.length;
-  const coloredMaxCaps = allColoredHolders.map(bx => getBoxType(bx.TypeId).capacity);
-
-  const baseCount = numColored > 0 ? Math.floor(remainingCardsCount / numColored) : 0;
-  const extra = numColored > 0 ? remainingCardsCount % numColored : 0;
-  const targetBoxCounts: number[] = [];
-
-  for (let i = 0; i < numColored; i++) {
-    const maxC = coloredMaxCaps[i];
-    const cnt = baseCount + (i < extra ? 1 : 0);
-    targetBoxCounts.push(Math.min(cnt, maxC));
+  if (colors.length <= 1) {
+    const candidateLevel: LevelData = {
+      ...data,
+      BoxNodes: data.BoxNodes.map(bx => ({
+        ...bx,
+        InitCards: completedCardsMap.get(bx.Id) || bx.InitCards,
+      })),
+      SpawnerNodes: (data.SpawnerNodes || []).map(sn => ({
+        ...sn,
+        SpawnBoxes: sn.SpawnBoxes.map(sb => ({
+          ...sb,
+          InitCards: completedCardsMap.get(sb.Id) || sb.InitCards,
+        })),
+      })),
+    };
+    return { level: candidateLevel, solvable: true, attempts: 0 };
   }
 
-  let diff = remainingCardsCount - targetBoxCounts.reduce((sum, c) => sum + c, 0);
-  for (let i = 0; i < targetBoxCounts.length; i++) {
-    if (diff > 0 && targetBoxCounts[i] < coloredMaxCaps[i]) {
-      const add = Math.min(diff, coloredMaxCaps[i] - targetBoxCounts[i]);
-      targetBoxCounts[i] += add;
-      diff -= add;
-    } else if (diff < 0 && targetBoxCounts[i] > 1) {
-      const sub = Math.min(-diff, targetBoxCounts[i] - 1);
-      targetBoxCounts[i] -= sub;
-      diff += sub;
-    }
-  }
-
-  interface HolderInfo {
-    id: string;
-    cap: number;
-    color: number;
-    isTray: boolean;
-    targetColors: number;
-  }
-
-  const allHolders: HolderInfo[] = [];
-  for (let i = 0; i < trays.length; i++) {
-    allHolders.push({
-      id: trays[i].Id,
-      cap: trayTargetCounts[i],
-      color: -1,
-      isTray: true,
-      targetColors: 2,
-    });
-  }
-  for (let i = 0; i < allColoredHolders.length; i++) {
-    allHolders.push({
-      id: allColoredHolders[i].Id,
-      cap: targetBoxCounts[i],
-      color: allColoredHolders[i].BoxColor,
-      isTray: false,
-      targetColors: 2,
-    });
-  }
-
-  const totalHoldersCount = allHolders.length;
   let bestLevel = data;
   let attempts = 0;
-  const maxAttempts = 600;
+  const maxAttempts = 500;
 
   while (attempts < maxAttempts) {
     attempts++;
 
-    // Target 70% 2 colors per box, 30% 3 colors per box
-    if (colors.length <= 1) {
-      for (const h of allHolders) h.targetColors = 1;
-    } else if (colors.length === 2) {
-      for (const h of allHolders) h.targetColors = 2;
-    } else {
-      const num3 = Math.max(1, Math.round(totalHoldersCount * 0.30));
-      const num2 = totalHoldersCount - num3;
-      const targetColorsList = [...Array(num2).fill(2), ...Array(num3).fill(3)];
-      // Shuffle target colors
-      for (let i = targetColorsList.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [targetColorsList[i], targetColorsList[j]] = [targetColorsList[j], targetColorsList[i]];
-      }
-      for (let i = 0; i < allHolders.length; i++) {
-        allHolders[i].targetColors = targetColorsList[i];
-      }
+    // Clone completed form cards
+    const currentCardsMap = new Map<string, number[]>();
+    for (const h of holders) {
+      currentCardsMap.set(h.id, [...(completedCardsMap.get(h.id) || [])]);
     }
 
-    const pool: Record<number, number> = { ...coloredCaps };
-    const boxCardsMap = new Map<string, number[]>();
-    let possible = true;
+    // Perform layer-constrained shuffle
+    const numSwaps = Math.max(120, holders.length * 25);
 
-    // Order holders: 3-color boxes and larger capacity boxes first
-    const holderOrder = [...allHolders].sort((a, b) => {
-      if (b.targetColors !== a.targetColors) return b.targetColors - a.targetColors;
-      return b.cap - a.cap;
-    });
+    for (let step = 0; step < numSwaps; step++) {
+      // Pick random holder A
+      const aIdx = Math.floor(Math.random() * holders.length);
+      const holderA = holders[aIdx];
+      const cardsA = currentCardsMap.get(holderA.id) || [];
+      if (cardsA.length === 0) continue;
 
-    for (const h of holderOrder) {
-      const cap = h.cap;
-      let tCol = Math.min(h.targetColors, colors.length);
-      const avail = colors.filter(c => (pool[c] || 0) > 0);
-      if (avail.length === 0) {
-        possible = false;
-        break;
-      }
-      tCol = Math.min(tCol, avail.length);
+      // Find eligible partner holders B (same layer or adjacent layer)
+      const eligiblePartners = holders.filter(
+        h => h.id !== holderA.id && Math.abs(h.layerId - holderA.layerId) <= 1 && (currentCardsMap.get(h.id)?.length || 0) > 0
+      );
+      if (eligiblePartners.length === 0) continue;
 
-      interface ComboCandidate {
-        cols: number[];
-        score: number;
-      }
-      const candidateCombos: ComboCandidate[] = [];
+      const holderB = eligiblePartners[Math.floor(Math.random() * eligiblePartners.length)];
+      const cardsB = currentCardsMap.get(holderB.id) || [];
 
-      const searchCombos = (reqSize: number) => {
-        if (reqSize === 2) {
-          for (let i = 0; i < avail.length; i++) {
-            for (let j = i + 1; j < avail.length; j++) {
-              const c1 = avail[i];
-              const c2 = avail[j];
-              if ((pool[c1] || 0) + (pool[c2] || 0) >= cap) {
-                const hasDiff = (c1 !== h.color || c2 !== h.color) ? 1 : 0;
-                const score = hasDiff * 1000 + (pool[c1] || 0) + (pool[c2] || 0);
-                candidateCombos.push({ cols: [c1, c2], score });
-              }
-            }
+      // Find distinct colors in A and B
+      const distinctA = Array.from(new Set(cardsA));
+      const distinctB = Array.from(new Set(cardsB));
+
+      // Filter colors where cA != cB
+      const candidatePairs: Array<{ cA: number; cB: number }> = [];
+      for (const cA of distinctA) {
+        for (const cB of distinctB) {
+          if (cA !== cB) {
+            candidatePairs.push({ cA, cB });
           }
-        } else if (reqSize === 3) {
-          for (let i = 0; i < avail.length; i++) {
-            for (let j = i + 1; j < avail.length; j++) {
-              for (let k = j + 1; k < avail.length; k++) {
-                const c1 = avail[i];
-                const c2 = avail[j];
-                const c3 = avail[k];
-                if ((pool[c1] || 0) + (pool[c2] || 0) + (pool[c3] || 0) >= cap) {
-                  const score = (pool[c1] || 0) + (pool[c2] || 0) + (pool[c3] || 0);
-                  candidateCombos.push({ cols: [c1, c2, c3], score });
+        }
+      }
+      if (candidatePairs.length === 0) continue;
+
+      const { cA, cB } = candidatePairs[Math.floor(Math.random() * candidatePairs.length)];
+
+      const countA = cardsA.filter(c => c === cA).length;
+      const countB = cardsB.filter(c => c === cB).length;
+
+      // Choose swap chunk size (1 or 2)
+      const maxK = Math.min(countA, countB);
+      const k = maxK >= 2 ? (Math.random() < 0.75 ? 2 : 1) : 1;
+
+      // Simulate swap for A: remove k of cA, add k of cB
+      const simCardsA = [...cardsA];
+      let removedA = 0;
+      for (let i = simCardsA.length - 1; i >= 0 && removedA < k; i--) {
+        if (simCardsA[i] === cA) {
+          simCardsA.splice(i, 1);
+          removedA++;
+        }
+      }
+      for (let i = 0; i < k; i++) simCardsA.push(cB);
+      const colorsInA = new Set(simCardsA).size;
+      if (colorsInA > holderA.maxColors) continue;
+
+      // Simulate swap for B: remove k of cB, add k of cA
+      const simCardsB = [...cardsB];
+      let removedB = 0;
+      for (let i = simCardsB.length - 1; i >= 0 && removedB < k; i--) {
+        if (simCardsB[i] === cB) {
+          simCardsB.splice(i, 1);
+          removedB++;
+        }
+      }
+      for (let i = 0; i < k; i++) simCardsB.push(cA);
+      const colorsInB = new Set(simCardsB).size;
+      if (colorsInB > holderB.maxColors) continue;
+
+      // Apply swap
+      currentCardsMap.set(holderA.id, simCardsA);
+      currentCardsMap.set(holderB.id, simCardsB);
+    }
+
+    // Monocolor fix pass: Ensure colored boxes are not 100% full of only their own color
+    if (colors.length > 1) {
+      for (const h of coloredHolders) {
+        const cards = currentCardsMap.get(h.id) || [];
+        if (cards.length >= h.capacity && cards.every(c => c === h.boxColor)) {
+          // Find an eligible partner with adjacent layer
+          const eligiblePartners = holders.filter(
+            p => p.id !== h.id && Math.abs(p.layerId - h.layerId) <= 1 && (currentCardsMap.get(p.id) || []).some(c => c !== h.boxColor)
+          );
+          if (eligiblePartners.length > 0) {
+            const partner = eligiblePartners[Math.floor(Math.random() * eligiblePartners.length)];
+            const pCards = currentCardsMap.get(partner.id) || [];
+            const otherCols = Array.from(new Set(pCards.filter(c => c !== h.boxColor)));
+            if (otherCols.length > 0) {
+              const cB = otherCols[0];
+              const k = Math.min(2, pCards.filter(c => c === cB).length, cards.filter(c => c === h.boxColor).length);
+              if (k > 0) {
+                const simA = [...cards];
+                let remA = 0;
+                for (let i = simA.length - 1; i >= 0 && remA < k; i--) {
+                  if (simA[i] === h.boxColor) { simA.splice(i, 1); remA++; }
+                }
+                for (let i = 0; i < k; i++) simA.push(cB);
+
+                const simB = [...pCards];
+                let remB = 0;
+                for (let i = simB.length - 1; i >= 0 && remB < k; i--) {
+                  if (simB[i] === cB) { simB.splice(i, 1); remB++; }
+                }
+                for (let i = 0; i < k; i++) simB.push(h.boxColor);
+
+                if (new Set(simA).size <= h.maxColors && new Set(simB).size <= partner.maxColors) {
+                  currentCardsMap.set(h.id, simA);
+                  currentCardsMap.set(partner.id, simB);
                 }
               }
             }
           }
-        } else if (reqSize === 1) {
-          for (const c of avail) {
-            if ((pool[c] || 0) >= cap) {
-              candidateCombos.push({ cols: [c], score: pool[c] || 0 });
-            }
-          }
-        }
-      };
-
-      searchCombos(tCol);
-      if (candidateCombos.length === 0) {
-        for (const fallbackSize of [2, 3, 1]) {
-          searchCombos(fallbackSize);
-          if (candidateCombos.length > 0) break;
         }
       }
+    }
 
-      if (candidateCombos.length === 0) {
-        possible = false;
-        break;
-      }
-
-      candidateCombos.sort((a, b) => b.score - a.score);
-      const topN = Math.min(3, candidateCombos.length);
-      const chosen = candidateCombos[Math.floor(Math.random() * topN)].cols;
-
-      const boxCards: number[] = [];
-      if (chosen.length === 1) {
-        const c1 = chosen[0];
-        for (let k = 0; k < cap; k++) boxCards.push(c1);
-        pool[c1] = (pool[c1] || 0) - cap;
-      } else if (chosen.length === 2) {
-        const [c1, c2] = chosen;
-        const half = Math.floor(cap / 2);
-        let take1 = Math.max(1, Math.min(half, pool[c1] || 0));
-        let take2 = cap - take1;
-        if (take2 > (pool[c2] || 0)) {
-          take2 = pool[c2] || 0;
-          take1 = cap - take2;
-        }
-        for (let k = 0; k < take1; k++) boxCards.push(c1);
-        for (let k = 0; k < take2; k++) boxCards.push(c2);
-        pool[c1] = (pool[c1] || 0) - take1;
-        pool[c2] = (pool[c2] || 0) - take2;
-      } else if (chosen.length === 3) {
-        const [c1, c2, c3] = chosen;
-        let t1 = Math.max(1, Math.min(Math.floor(cap / 3), pool[c1] || 0));
-        const rem = cap - t1;
-        let t2 = Math.max(1, Math.min(Math.floor(rem / 2), pool[c2] || 0));
-        let t3 = rem - t2;
-        if (t3 > (pool[c3] || 0)) {
-          const diffT = t3 - (pool[c3] || 0);
-          t3 = pool[c3] || 0;
-          if ((pool[c1] || 0) >= t1 + diffT) {
-            t1 += diffT;
-          } else if ((pool[c2] || 0) >= t2 + diffT) {
-            t2 += diffT;
-          } else {
-            possible = false;
-            break;
-          }
-        }
-        for (let k = 0; k < t1; k++) boxCards.push(c1);
-        for (let k = 0; k < t2; k++) boxCards.push(c2);
-        for (let k = 0; k < t3; k++) boxCards.push(c3);
-        pool[c1] = (pool[c1] || 0) - t1;
-        pool[c2] = (pool[c2] || 0) - t2;
-        pool[c3] = (pool[c3] || 0) - t3;
-      }
-
-      // Group cards contiguously
-      const myColor = h.color;
+    // Group cards contiguously in each box
+    for (const h of holders) {
+      const rawCards = currentCardsMap.get(h.id) || [];
       const groups = new Map<number, number>();
-      for (const c of boxCards) {
+      for (const c of rawCards) {
         groups.set(c, (groups.get(c) || 0) + 1);
       }
+
       const grouped: number[] = [];
-      if (groups.has(myColor)) {
-        const count = groups.get(myColor)!;
-        for (let k = 0; k < count; k++) grouped.push(myColor);
-        groups.delete(myColor);
+      // Put matching boxColor cards first if present
+      if (!h.isTray && groups.has(h.boxColor)) {
+        const count = groups.get(h.boxColor)!;
+        for (let k = 0; k < count; k++) grouped.push(h.boxColor);
+        groups.delete(h.boxColor);
       }
       for (const [col, count] of groups.entries()) {
         for (let k = 0; k < count; k++) grouped.push(col);
       }
 
-      boxCardsMap.set(h.id, grouped);
+      currentCardsMap.set(h.id, grouped);
     }
 
-    if (!possible || Object.values(pool).some(cnt => cnt > 0)) {
-      continue;
-    }
-
-    // Process spawner boxes if any
-    const updatedSpawners = (data.SpawnerNodes || []).map(sn => ({
-      ...sn,
-      SpawnBoxes: sn.SpawnBoxes.map(sb => {
-        const assigned = boxCardsMap.get(sb.Id);
-        if (assigned) return { ...sb, InitCards: assigned };
-        return { ...sb };
-      }),
-    }));
-
+    // Build candidate level
     const candidateLevel: LevelData = {
       ...data,
       BoxNodes: data.BoxNodes.map(bx => ({
         ...bx,
-        InitCards: boxCardsMap.get(bx.Id) || bx.InitCards,
+        InitCards: currentCardsMap.get(bx.Id) || bx.InitCards,
       })),
-      SpawnerNodes: updatedSpawners,
+      SpawnerNodes: (data.SpawnerNodes || []).map(sn => ({
+        ...sn,
+        SpawnBoxes: sn.SpawnBoxes.map(sb => ({
+          ...sb,
+          InitCards: currentCardsMap.get(sb.Id) || sb.InitCards,
+        })),
+      })),
     };
 
-    // Verify balance matches exact capacity
-    const issues = validateLevel(candidateLevel);
-    const hasCapacityWarning = issues.some(i => i.message.includes('does not match total box capacity'));
-    if (hasCapacityWarning) {
-      continue;
-    }
+    // Verify rules
+    // Rule 1: No box is empty
+    const hasEmpty = candidateLevel.BoxNodes.some(b => !b.InitCards || b.InitCards.length === 0);
+    if (hasEmpty) continue;
 
-    // Rule: No colored box may contain only matching cards when completed
+    // Rule 2: Max colors per box respected
+    const violatesMaxColors = candidateLevel.BoxNodes.some(b => {
+      const bType = getBoxType(b.TypeId, b.IsPaperBox);
+      const maxC = getMaxColorsForCapacity(bType.capacity);
+      return new Set(b.InitCards).size > maxC;
+    });
+    if (violatesMaxColors) continue;
+
+    // Rule 3: No monocolor filled colored box
     if (colors.length > 1) {
-      const hasMonocolorFilledBox = candidateLevel.BoxNodes.some(bx => {
-        if (bx.IsPaperBox || getBoxType(bx.TypeId).isTray) return false;
-        const bType = getBoxType(bx.TypeId);
-        return bx.InitCards.length >= bType.capacity && bx.InitCards.every(c => c === bx.BoxColor);
+      const hasMonocolorFilled = candidateLevel.BoxNodes.some(b => {
+        if (b.IsPaperBox || getBoxType(b.TypeId).isTray) return false;
+        const bType = getBoxType(b.TypeId);
+        return b.InitCards.length >= bType.capacity && b.InitCards.every(c => c === b.BoxColor);
       });
-      if (hasMonocolorFilledBox) {
-        continue;
-      }
-
-      const hasMonocolorFilledSpawner = (candidateLevel.SpawnerNodes || []).some(sn =>
-        sn.SpawnBoxes.some(sb => {
-          if (sb.IsPaperBox || getBoxType(sb.TypeId).isTray) return false;
-          const bType = getBoxType(sb.TypeId);
-          return sb.InitCards.length >= bType.capacity && sb.InitCards.every(c => c === sb.BoxColor);
-        })
-      );
-      if (hasMonocolorFilledSpawner) {
-        continue;
-      }
+      if (hasMonocolorFilled) continue;
     }
 
-    // Rule: No box is empty
-    const hasEmptyBox = candidateLevel.BoxNodes.some(bx => !bx.InitCards || bx.InitCards.length === 0);
-    if (hasEmptyBox) {
-      continue;
-    }
+    // Rule 4: Total cards exactly match colored capacities
+    const issues = validateLevel(candidateLevel);
+    const hasCapError = issues.some(i => i.message.includes('does not match total box capacity'));
+    if (hasCapError) continue;
 
-    // Verify solvability with maxSlots
+    // Check solvability
     const solveRes = isLevelSolvable(candidateLevel, maxSlots);
     if (solveRes.solvable) {
       return {
@@ -699,6 +730,7 @@ export function balanceLevelCardDeckResult(data: LevelData, maxSlots = 4, maxCol
         attempts,
       };
     }
+
     bestLevel = candidateLevel;
   }
 
@@ -709,6 +741,6 @@ export function balanceLevelCardDeckResult(data: LevelData, maxSlots = 4, maxCol
   };
 }
 
-export function balanceLevelCardDeck(data: LevelData, maxSlots = 4, maxColorsPerBox = 3): LevelData {
-  return balanceLevelCardDeckResult(data, maxSlots, maxColorsPerBox).level;
+export function balanceLevelCardDeck(data: LevelData, maxSlots = 4): LevelData {
+  return balanceLevelCardDeckResult(data, maxSlots).level;
 }
